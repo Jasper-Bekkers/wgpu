@@ -20,6 +20,7 @@ fn function_() {
     var phi_28_: type_2;
     var phi_29_: type_2;
     var phi_43_: type_2;
+    var local: u32;
     var phi_54_: bool;
 
     let _e11 = global_1.member;
@@ -41,8 +42,15 @@ fn function_() {
                 break;
             }
             case 1: {
-                let _e31 = atomicCompareExchangeWeak((&global.member), 3u, _e27.member_1);
-                phi_54_ = select(true, false, (_e31.old_value == 3u));
+                loop {
+                    let _e32 = atomicCompareExchangeWeak((&global.member), 3u, _e27.member_1);
+                    if (_e32.exchanged || (_e32.old_value != 3u)) {
+                        local = _e32.old_value;
+                        break;
+                    }
+                }
+                let _e37 = local;
+                phi_54_ = select(true, false, (_e37 == 3u));
                 break;
             }
             default: {
@@ -50,11 +58,11 @@ fn function_() {
                 break;
             }
         }
-        let _e36 = phi_54_;
+        let _e41 = phi_54_;
         continue;
         continuing {
             phi_28_ = _e25;
-            break if !(_e36);
+            break if !(_e41);
         }
     }
     return;

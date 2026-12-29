@@ -37,5 +37,35 @@ fn atomic_compare_exchange_roundtrip_to_spirv() {
     .unwrap();
 
     let parsed_info = validator.validate(&parsed).unwrap();
+
+    // The SPIR-V backend emits strong OpAtomicCompareExchange. A weak
+    // implementation can report failure with old == expected. Only that
+    // outcome must retry. Check the completion predicate in the imported IR.
+    use naga::{BinaryOperator, Expression};
+    assert!(parsed.functions.iter().any(|(_, fun)| {
+        let expressions = &fun.expressions;
+        expressions.iter().any(|(_, expr)| {
+            let Expression::Binary {
+                op: BinaryOperator::LogicalOr,
+                left,
+                right,
+            } = *expr else {
+                return false;
+            };
+            let Expression::AccessIndex { base, index: 1 } = expressions[left] else {
+                return false;
+            };
+            let Expression::Binary {
+                op: BinaryOperator::NotEqual,
+                left: observed,
+                ..
+            } = expressions[right] else {
+                return false;
+            };
+            matches!(expressions[base], Expression::AtomicResult { comparison: true, .. })
+                && matches!(expressions[observed], Expression::AccessIndex { base: old, index: 0 } if old == base)
+        })
+    }));
+
     naga::back::spv::write_vec(&parsed, &parsed_info, &options, Some(&pipeline_options)).unwrap();
 }

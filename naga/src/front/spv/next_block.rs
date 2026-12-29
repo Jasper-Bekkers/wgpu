@@ -3068,47 +3068,104 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
 
                     block.extend(emitter.finish(ctx.expressions));
 
-                    // Create an expression for our atomic result
-                    let atomic_lexp_handle = {
-                        let expr = crate::Expression::AtomicResult {
+                    // SPIR-V requires a strong comparison. The target atomic
+                    // may fail spuriously even when the expected value matches.
+                    // Retry only that case, using operands evaluated once in
+                    // the source block. Return the final observed scalar.
+                    use crate::{BinaryOperator, Block, Expression, Statement};
+                    let local = ctx.local_arena.append(
+                        crate::LocalVariable {
+                            name: None,
+                            ty: p_base_ty_h,
+                            init: None,
+                        },
+                        span,
+                    );
+                    let pointer = ctx
+                        .expressions
+                        .append(Expression::LocalVariable(local), span);
+                    let result = ctx.expressions.append(
+                        Expression::AtomicResult {
                             ty: atomic_result_struct_ty_h,
                             comparison: true,
-                        };
-                        ctx.expressions.append(expr, span)
-                    };
+                        },
+                        span,
+                    );
+                    let mut body = Block::new();
+                    body.push(
+                        Statement::Atomic {
+                            pointer: p_exp_h,
+                            fun: crate::AtomicFunction::Exchange {
+                                compare: Some(c_lexp_handle),
+                            },
+                            value: v_lexp_handle,
+                            result: Some(result),
+                        },
+                        span,
+                    );
 
                     emitter.start(ctx.expressions);
-
-                    // Create an dot accessor to extract the value from the
-                    // result struct __atomic_compare_exchange_result<T> and use that
-                    // as the expression for the result_id
-                    {
-                        let expr = crate::Expression::AccessIndex {
-                            base: atomic_lexp_handle,
-                            index: 0,
-                        };
-                        let handle = ctx.expressions.append(expr, span);
-                        // Use this dot accessor as the result id's expression
-                        let _ = self.lookup_expression.insert(
-                            result_id,
-                            LookupExpression {
-                                handle,
-                                type_id: result_type_id,
-                                block_id,
+                    let [old, exchanged] = [0, 1].map(|index| {
+                        ctx.expressions.append(
+                            Expression::AccessIndex {
+                                base: result,
+                                index,
                             },
-                        );
-                    }
-
-                    // Create a statement for the op itself
-                    let stmt = crate::Statement::Atomic {
-                        pointer: p_exp_h,
-                        fun: crate::AtomicFunction::Exchange {
-                            compare: Some(c_lexp_handle),
+                            span,
+                        )
+                    });
+                    let mismatch = ctx.expressions.append(
+                        Expression::Binary {
+                            op: BinaryOperator::NotEqual,
+                            left: old,
+                            right: c_lexp_handle,
                         },
-                        value: v_lexp_handle,
-                        result: Some(atomic_lexp_handle),
-                    };
-                    block.push(stmt, span);
+                        span,
+                    );
+                    let done = ctx.expressions.append(
+                        Expression::Binary {
+                            op: BinaryOperator::LogicalOr,
+                            left: exchanged,
+                            right: mismatch,
+                        },
+                        span,
+                    );
+                    body.extend(emitter.finish(ctx.expressions));
+                    let mut accept = Block::new();
+                    accept.push(
+                        Statement::Store {
+                            pointer,
+                            value: old,
+                        },
+                        span,
+                    );
+                    accept.push(Statement::Break, span);
+                    body.push(
+                        Statement::If {
+                            condition: done,
+                            accept,
+                            reject: Block::new(),
+                        },
+                        span,
+                    );
+                    block.push(
+                        Statement::Loop {
+                            body,
+                            continuing: Block::new(),
+                            break_if: None,
+                        },
+                        span,
+                    );
+                    emitter.start(ctx.expressions);
+                    let handle = ctx.expressions.append(Expression::Load { pointer }, span);
+                    self.lookup_expression.insert(
+                        result_id,
+                        LookupExpression {
+                            handle,
+                            type_id: result_type_id,
+                            block_id,
+                        },
+                    );
 
                     // Store any associated global variables so we can upgrade their types later
                     self.record_atomic_access(ctx, p_exp_h)?;
