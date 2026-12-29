@@ -80,27 +80,23 @@ fn extract_image_coordinates(
     coordinate_ty: Handle<crate::Type>,
     ctx: &mut super::BlockContext,
 ) -> (Handle<crate::Expression>, Option<Handle<crate::Expression>>) {
-    let (given_size, kind) = match ctx.module.types[coordinate_ty].inner {
-        crate::TypeInner::Scalar(Scalar { kind, .. }) => (None, kind),
-        crate::TypeInner::Vector {
-            size,
-            scalar: Scalar { kind, .. },
-        } => (Some(size), kind),
+    let (given_size, scalar) = match ctx.module.types[coordinate_ty].inner {
+        crate::TypeInner::Scalar(scalar) => (None, scalar),
+        crate::TypeInner::Vector { size, scalar } => (Some(size), scalar),
         ref other => unreachable!("Unexpected texture coordinate {:?}", other),
     };
 
     let required_size = image_dim.required_coordinate_size();
+    // The global image declaration cannot predict the scalar kind of
+    // integer coordinates. Intern the split vector at its point of use.
     let required_ty = required_size.map(|size| {
-        ctx.module
-            .types
-            .get(&crate::Type {
+        ctx.module.types.insert(
+            crate::Type {
                 name: None,
-                inner: crate::TypeInner::Vector {
-                    size,
-                    scalar: Scalar { kind, width: 4 },
-                },
-            })
-            .expect("Required coordinate type should have been set up by `parse_type_image`!")
+                inner: crate::TypeInner::Vector { size, scalar },
+            },
+            ctx.expressions.get_span(base),
+        )
     });
     let extra_expr = crate::Expression::AccessIndex {
         base,
@@ -227,7 +223,7 @@ pub(super) fn patch_comparison_type(
             arrayed,
         },
         crate::TypeInner::Sampler { .. } => crate::TypeInner::Sampler { comparison: true },
-        ref other => unreachable!("Unexpected type for comparison mutation: {:?}", other),
+        _ => return false,
     };
 
     let name = original_ty.name.clone();
