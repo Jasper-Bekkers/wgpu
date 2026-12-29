@@ -136,3 +136,28 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
         })
     }
 }
+
+/// A writer result for differential tests. The underlying source obligations
+/// remain accessible, including float modes that WGSL cannot express.
+#[cfg(feature = "wgsl-out")]
+#[derive(Debug)]
+pub struct WgslCandidate<'a> {
+    pub source: &'a ControlledModule,
+    pub text: alloc::string::String,
+}
+
+#[cfg(feature = "wgsl-out")]
+impl ControlledModule {
+    /// Validate against the WGSL writer's capabilities before attempting
+    /// output. Code generation alone cannot discharge SPIR-V controls.
+    pub fn write_wgsl_candidate(&self) -> Result<WgslCandidate<'_>, crate::back::wgsl::Error> {
+        use crate::back::wgsl::{self, WriterFlags};
+        use crate::valid::{ValidationFlags, Validator};
+        let mut validator = Validator::new(ValidationFlags::all(), wgsl::supported_capabilities());
+        let info = self.validate(&mut validator).map_err(|error| {
+            wgsl::Error::Custom(alloc::format!("WGSL target validation: {error:?}"))
+        })?;
+        let text = wgsl::write_string(&self.module, &info, WriterFlags::EXPLICIT_TYPES)?;
+        Ok(WgslCandidate { source: self, text })
+    }
+}

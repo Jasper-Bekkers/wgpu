@@ -35,6 +35,8 @@ mod image;
 mod next_block;
 mod null;
 
+#[cfg(feature = "wgsl-out")]
+pub use controls::WgslCandidate;
 pub use controls::{ControlledExpression, ControlledModule, EntryControl};
 pub use error::Error;
 
