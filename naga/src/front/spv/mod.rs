@@ -228,6 +228,7 @@ enum Majority {
 
 #[derive(Debug, Default)]
 struct Decoration {
+    block: bool,
     no_contraction: bool,
     non_uniform: bool,
     name: Option<String>,
@@ -808,6 +809,10 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
             }
             spirv::Decoration::BufferBlock => {
                 dec.storage_buffer = true;
+            }
+            spirv::Decoration::Block if self.controls.is_some() => {
+                inst.expect(base_words + 1)?;
+                dec.block = true;
             }
             spirv::Decoration::Offset => {
                 inst.expect(base_words + 2)?;
@@ -2438,8 +2443,11 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
             }
         }
 
-        // Don't bother with pointer stuff for `Handle` types.
-        let lookup_ty = if space == crate::AddressSpace::Handle {
+        // A binding array is selected before its storage pointer exists.
+        // A pointer to the entire binding array is not a Naga data pointer.
+        let binding_array =
+            self.controls.is_some() && matches!(base_inner, crate::TypeInner::BindingArray { .. });
+        let lookup_ty = if space == crate::AddressSpace::Handle || binding_array {
             base_lookup_ty.clone()
         } else {
             LookupType {
@@ -2513,8 +2521,14 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
         // Anyway, at the moment we don't support other kinds of image / sampler
         // arrays than those binding-based, so this assumption is pretty safe
         // for now.
-        let inner = if let crate::TypeInner::Image { .. } | crate::TypeInner::Sampler { .. } =
-            module.types[base].inner
+        let inner = if matches!(
+            module.types[base].inner,
+            crate::TypeInner::Image { .. } | crate::TypeInner::Sampler { .. }
+        ) || (decor.array_stride.is_none()
+            && self
+                .controls
+                .as_ref()
+                .is_some_and(|c| c.blocks.contains_key(&type_id)))
         {
             crate::TypeInner::BindingArray {
                 base,
@@ -2564,8 +2578,14 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
         self.layouter.update(module.to_ctx()).unwrap();
 
         // HACK same case as in `parse_type_array()`
-        let inner = if let crate::TypeInner::Image { .. } | crate::TypeInner::Sampler { .. } =
-            module.types[base].inner
+        let inner = if matches!(
+            module.types[base].inner,
+            crate::TypeInner::Image { .. } | crate::TypeInner::Sampler { .. }
+        ) || (decor.array_stride.is_none()
+            && self
+                .controls
+                .as_ref()
+                .is_some_and(|c| c.blocks.contains_key(&type_id)))
         {
             crate::TypeInner::BindingArray {
                 base: self.lookup_type.lookup(type_id)?.handle,
@@ -2677,6 +2697,15 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
         span = alignment.round_up(span);
 
         let inner = crate::TypeInner::Struct { span, members };
+
+        if parent_decor
+            .as_ref()
+            .is_some_and(|d| d.block || d.storage_buffer)
+        {
+            if let Some(controls) = &mut self.controls {
+                controls.blocks.insert(id, storage_access);
+            }
+        }
 
         let ty_handle = module.types.insert(
             crate::Type {
@@ -3074,11 +3103,20 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
             }
         }
 
+        // SPIR-V access qualifiers belong to the variable. In a binding
+        // array Naga needs them on its element type as well.
+        let binding = match module.types[ty].inner {
+            crate::TypeInner::BindingArray { base, size } if self.controls.is_some() => {
+                Some((base, size))
+            }
+            _ => None,
+        };
+        let element = binding.map_or(ty, |(base, _)| base);
         if let crate::TypeInner::Image {
             dim,
             arrayed,
             class: crate::ImageClass::Storage { format, access: _ },
-        } = module.types[ty].inner
+        } = module.types[element].inner
         {
             // Storage image types in IR have to contain the access, but not in the SPIR-V.
             // The same image type in SPIR-V can be used (and has to be used) for multiple images.
@@ -3096,9 +3134,18 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                 },
                 Default::default(),
             );
+            if let Some((_, size)) = binding {
+                ty = module.types.insert(
+                    crate::Type {
+                        name: None,
+                        inner: crate::TypeInner::BindingArray { base: ty, size },
+                    },
+                    span,
+                );
+            }
         }
 
-        let ext_class = match self.lookup_storage_buffer_types.get(&ty) {
+        let ext_class = match self.lookup_storage_buffer_types.get(&element) {
             Some(&access) => ExtendedClass::Global(crate::AddressSpace::Storage { access }),
             None => map_storage_class(storage_class)?,
         };
@@ -3107,6 +3154,13 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
             ExtendedClass::Global(mut space) => {
                 if let crate::AddressSpace::Storage { ref mut access } = space {
                     *access &= dec.flags.to_storage_access();
+                    if let (Some(controls), Some(base)) =
+                        (&self.controls, self.lookup_type.lookup(type_id)?.base_id)
+                    {
+                        if let Some(block_access) = controls.blocks.get(&base) {
+                            *access &= *block_access;
+                        }
+                    }
                 }
                 let var = crate::GlobalVariable {
                     binding: dec.resource_binding(),
@@ -3273,10 +3327,11 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
             crate::Expression::Access { base, index } => {
                 log::debug!("\t\t  access {handle:?} {index:?}");
                 let ty = self.record_atomic_access(ctx, base)?;
-                let crate::TypeInner::Array { base, .. } = ctx.module.types[ty].inner else {
-                    unreachable!("Atomic operations on Access expressions only work for arrays");
-                };
-                Ok(base)
+                match ctx.module.types[ty].inner {
+                    crate::TypeInner::Array { base, .. }
+                    | crate::TypeInner::BindingArray { base, .. } => Ok(base),
+                    _ => Err(Error::UnsupportedType(ty)),
+                }
             }
             crate::Expression::AccessIndex { base, index } => {
                 log::debug!("\t\t  access index {handle:?} {index:?}");
@@ -3287,10 +3342,9 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                         self.upgrade_atomics.insert_field(ty, index);
                         Ok(members[index].ty)
                     }
-                    crate::TypeInner::Array { base, .. } => {
-                        Ok(base)
-                    }
-                    _ => unreachable!("Atomic operations on AccessIndex expressions only work for structs and arrays"),
+                    crate::TypeInner::Array { base, .. }
+                    | crate::TypeInner::BindingArray { base, .. } => Ok(base),
+                    _ => Err(Error::UnsupportedType(ty)),
                 }
             }
             crate::Expression::GlobalVariable(h) => {

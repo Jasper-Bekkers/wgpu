@@ -28,13 +28,23 @@ impl super::BlockContext<'_> {
     fn get_image_expr_ty(
         &self,
         handle: Handle<crate::Expression>,
+        resolve_binding_array: bool,
     ) -> Result<Handle<crate::Type>, Error> {
         match self.expressions[handle] {
             crate::Expression::GlobalVariable(handle) => {
                 Ok(self.module.global_variables[handle].ty)
             }
             crate::Expression::FunctionArgument(i) => Ok(self.arguments[i as usize].ty),
-            crate::Expression::Access { base, .. } => Ok(self.get_image_expr_ty(base)?),
+            crate::Expression::Access { base, .. } => {
+                let ty = self.get_image_expr_ty(base, resolve_binding_array)?;
+                if resolve_binding_array {
+                    if let crate::TypeInner::BindingArray { base, .. } = self.module.types[ty].inner
+                    {
+                        return Ok(base);
+                    }
+                }
+                Ok(ty)
+            }
             ref other => Err(Error::InvalidImageExpression(other.clone())),
         }
     }
@@ -279,6 +289,9 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
         let image_ops = if words_left != 0 { self.next()? } else { 0 };
 
         if image_ops != 0 {
+            if self.controls.is_some() {
+                return Err(Error::UnsupportedImageOperands(image_ops));
+            }
             let other = spirv::ImageOperands::from_bits_truncate(image_ops);
             log::warn!("Unknown image write ops {other:?}");
             for _ in 1..words_left {
@@ -287,7 +300,7 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
         }
 
         let image_lexp = self.lookup_expression.lookup(image_id)?;
-        let image_ty = ctx.get_image_expr_ty(image_lexp.handle)?;
+        let image_ty = ctx.get_image_expr_ty(image_lexp.handle, self.controls.is_some())?;
 
         let coord_lexp = self.lookup_expression.lookup(coordinate_id)?;
         let coord_handle =
@@ -404,6 +417,9 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
                     words_left -= 1;
                 }
                 other => {
+                    if self.controls.is_some() {
+                        return Err(Error::UnsupportedImageOperands(image_ops));
+                    }
                     log::warn!("Unknown image load op {other:?}");
                     for _ in 0..words_left {
                         self.next()?;
@@ -417,7 +433,7 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
         // No need to call get_expr_handle here since only globals/arguments are
         // allowed as images and they are always in the root scope
         let image_lexp = self.lookup_expression.lookup(image_id)?;
-        let image_ty = ctx.get_image_expr_ty(image_lexp.handle)?;
+        let image_ty = ctx.get_image_expr_ty(image_lexp.handle, self.controls.is_some())?;
 
         let coord_lexp = self.lookup_expression.lookup(coordinate_id)?;
         let coord_handle =
@@ -536,7 +552,8 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
 
                     let is_depth_image = {
                         let image_lexp = self.lookup_sampled_image.lookup(sampled_image_id)?;
-                        let image_ty = ctx.get_image_expr_ty(image_lexp.image)?;
+                        let image_ty =
+                            ctx.get_image_expr_ty(image_lexp.image, self.controls.is_some())?;
                         matches!(
                             ctx.module.types[image_ty].inner,
                             crate::TypeInner::Image {
@@ -546,6 +563,23 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
                         )
                     };
 
+                    if self.controls.is_some() && (options.compare || is_depth_image) {
+                        // The comparison path uses level zero. The depth
+                        // path converts to i32. Prove these cases instead of
+                        // silently throwing away a dynamic or fractional LOD.
+                        let crate::Expression::Constant(c) = ctx.expressions[lod_handle] else {
+                            return Err(Error::UnsupportedDepthLevel);
+                        };
+                        let init = ctx.module.constants[c].init;
+                        match ctx.module.global_expressions[init] {
+                            crate::Expression::Literal(crate::Literal::F32(v))
+                                if v == 0.0
+                                    || (!options.compare
+                                        && f64::from(v as i32) == f64::from(v)) => {}
+                            crate::Expression::ZeroValue(_) => {}
+                            _ => return Err(Error::UnsupportedDepthLevel),
+                        }
+                    }
                     level = if options.compare {
                         log::debug!("Assuming {lod_handle:?} is zero");
                         crate::SampleLevel::Zero
@@ -586,6 +620,9 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
                         body_idx,
                     );
                     level = if options.compare {
+                        if self.controls.is_some() {
+                            return Err(Error::UnsupportedDepthLevel);
+                        }
                         log::debug!(
                             "Assuming gradients {grad_x_handle:?} and {grad_y_handle:?} are not greater than 1"
                         );
@@ -613,6 +650,9 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
                     words_left -= 1;
                 }
                 other => {
+                    if self.controls.is_some() {
+                        return Err(Error::UnsupportedImageOperands(image_ops));
+                    }
                     log::warn!("Unknown image sample operand {other:?}");
                     for _ in 0..words_left {
                         self.next()?;

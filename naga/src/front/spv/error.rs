@@ -46,6 +46,10 @@ pub enum Error {
     UnsupportedImageDim(spirv::Word),
     #[error("unsupported image format %{0}")]
     UnsupportedImageFormat(spirv::Word),
+    #[error("unsupported image operands {0:#x}")]
+    UnsupportedImageOperands(spirv::Word),
+    #[error("unproven conversion of depth sampling level")]
+    UnsupportedDepthLevel,
     #[error("unsupported builtin %{0}")]
     UnsupportedBuiltIn(spirv::Word),
     #[error("unsupported control flow %{0}")]

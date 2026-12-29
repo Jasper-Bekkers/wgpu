@@ -18,6 +18,8 @@ pub(super) fn supports_non_uniform(cap: spirv::Capability) -> bool {
 
 #[derive(Default)]
 pub(super) struct Pending {
+    /// Keep SPIR-V block identity separate from Naga's interned struct type.
+    pub blocks: FastHashMap<Word, crate::StorageAccess>,
     pub capabilities: Vec<spirv::Capability>,
     pub preserve_f32: FastHashSet<Word>,
     pub entries: Vec<(Word, usize)>,
