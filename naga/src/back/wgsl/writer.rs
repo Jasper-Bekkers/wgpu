@@ -296,6 +296,7 @@ impl<W: Write> Writer<W> {
             per_vertex: bool,
             binding_array: bool,
             debug_printf: bool,
+            subgroups: bool,
         }
         let mut needed = RequiredEnabled {
             mesh_shaders: module.uses_mesh_shaders(),
@@ -309,6 +310,12 @@ impl<W: Write> Writer<W> {
             } => {
                 needed.dual_source_blending = true;
             }
+            crate::Binding::BuiltIn(
+                crate::BuiltIn::NumSubgroups
+                | crate::BuiltIn::SubgroupId
+                | crate::BuiltIn::SubgroupSize
+                | crate::BuiltIn::SubgroupInvocationId,
+            ) => needed.subgroups = true,
             crate::Binding::BuiltIn(crate::BuiltIn::ClipDistances) => {
                 needed.clip_distances = true;
             }
@@ -433,6 +440,21 @@ impl<W: Write> Writer<W> {
             needed.ray_tracing_pipeline = true;
         }
 
+        use crate::Statement;
+        let functions = module.functions.iter().map(|(_, f)| f);
+        let entries = module.entry_points.iter().map(|ep| &ep.function);
+        needed.subgroups |= functions.chain(entries).any(|function| {
+            proc::any_statement(&function.body, &mut |stmt| match *stmt {
+                Statement::SubgroupBallot { .. }
+                | Statement::SubgroupGather { .. }
+                | Statement::SubgroupCollectiveOperation { .. }
+                | Statement::SubgroupBallotFindBit { .. } => true,
+                Statement::ControlBarrier(flags) | Statement::MemoryBarrier(flags) => {
+                    flags.contains(crate::Barrier::SUB_GROUP)
+                }
+                _ => false,
+            })
+        });
         needed.debug_printf = module.uses_debug_printf();
         needed.int64 |= module.uses_int64_literals();
 
@@ -492,6 +514,10 @@ impl<W: Write> Writer<W> {
         }
         if needed.per_vertex {
             writeln!(self.out, "enable wgpu_per_vertex;")?;
+            any_written = true;
+        }
+        if needed.subgroups {
+            writeln!(self.out, "enable subgroups;")?;
             any_written = true;
         }
         if needed.debug_printf {
@@ -2371,6 +2397,24 @@ mod tests {
         valid::{Capabilities, ValidationFlags, Validator},
         AddressSpace,
     };
+
+    #[test]
+    fn subgroup_directive_round_trip() {
+        for (src, expected) in [
+            ("@compute @workgroup_size(1) fn main() {}", false),
+            ("@compute @workgroup_size(1) fn main(@builtin(subgroup_size) n: u32) {}", true),
+            ("fn f() { if true { let x = subgroupBroadcastFirst(1u); } } @compute @workgroup_size(1) fn main() { f(); }", true),
+            ("@compute @workgroup_size(1) fn main() { subgroupBarrier(); }", true),
+            ("@compute @workgroup_size(1) fn main() { let x = subgroupAdd(1u); let y = subgroupBallot(true); }", true),
+        ] {
+            let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
+            let module = parse_str(src).unwrap();
+            let info = validator.validate(&module).unwrap();
+            let out = write_string(&module, &info, WriterFlags::empty()).unwrap();
+            assert_eq!(out.matches("enable subgroups;").count(), usize::from(expected));
+            validator.validate(&parse_str(&out).unwrap()).unwrap();
+        }
+    }
 
     #[test]
     fn entry_point_attributes_use_generated_global_names() {

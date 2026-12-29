@@ -5487,29 +5487,29 @@ fn invalid_clip_distances() {
 }
 
 #[test]
-fn recognized_but_unimplemented_enable_extension() {
-    let extension = naga::front::wgsl::UnimplementedEnableExtension::Subgroups;
-    // NOTE: We match exhaustively here to help maintainers add or remove variants to the above
-    // array.
-    let snapshot = match extension {
-            naga::front::wgsl::UnimplementedEnableExtension::Subgroups => "\
-error: the `subgroups` enable-extension is not yet supported
+fn subgroup_extension_checks_capability() {
+    use naga::front::wgsl::{Frontend, Options};
+    use naga::valid::Capabilities;
+
+    let mut options = Options::new();
+    options.capabilities.remove(Capabilities::SUBGROUP);
+    let mut frontend = Frontend::new_with_options(options);
+    let shader = "enable subgroups;";
+    let error = frontend.parse(shader).unwrap_err();
+    assert_eq!(
+        error.emit_to_string(shader),
+        "error: the `subgroups` extension is not supported in the current environment
   ┌─ wgsl:1:8
   │
 1 │ enable subgroups;
-  │        ^^^^^^^^^ this enable-extension specifies standard functionality which is not yet implemented in Naga
-  │
-  = note: Let Naga maintainers know that you ran into this at <https://github.com/gfx-rs/wgpu/issues/5555>, so they can prioritize it!
+  │        ^^^^^^^^^ unsupported enable-extension
 
-",
-        };
-
-    let shader = {
-        let extension = naga::front::wgsl::EnableExtension::Unimplemented(extension);
-        format!("enable {};", extension.to_ident())
-    };
-
-    check(&shader, snapshot);
+"
+    );
+    let mut options = Options::new();
+    options.capabilities = Capabilities::SUBGROUP;
+    frontend.set_options(options);
+    frontend.parse(shader).unwrap();
 }
 
 #[test]
