@@ -1608,6 +1608,15 @@ impl<W: Write> Writer<W> {
         match expressions[expr] {
             Expression::Literal(literal) => match literal {
                 crate::Literal::F16(value) => write!(self.out, "{value}h")?,
+                // The shortest round-tripping decimal for f32::MAX exceeds
+                // the maximum finite value. WGSL checks the literal's range
+                // before rounding, so spell the two endpoints exactly.
+                crate::Literal::F32(value) if value == f32::MAX => {
+                    write!(self.out, "0x1.fffffep+127f")?
+                }
+                crate::Literal::F32(value) if value == f32::MIN => {
+                    write!(self.out, "-0x1.fffffep+127f")?
+                }
                 crate::Literal::F32(value) => write!(self.out, "{value}f")?,
                 crate::Literal::U16(value) => write!(self.out, "u16({value})")?,
                 crate::Literal::I16(value) => write!(self.out, "i16({value})")?,

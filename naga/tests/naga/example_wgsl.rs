@@ -75,3 +75,36 @@ fn explicit_types_roundtrip_predeclared_results() {
         validator.validate(&parsed).unwrap();
     }
 }
+
+#[cfg(feature = "wgsl-out")]
+#[test]
+fn roundtrip_binary32_extrema() {
+    use naga::back::wgsl::{write_string, WriterFlags};
+    use naga::valid::{Capabilities, ValidationFlags};
+    use naga::{Expression, Literal};
+
+    let source = "const high = 0x1.fffffep+127f; const low = -0x1.fffffep+127f;";
+    let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
+    let module = wgsl::parse_str(source).unwrap();
+    let info = validator.validate(&module).unwrap();
+    for flags in [WriterFlags::empty(), WriterFlags::EXPLICIT_TYPES] {
+        let output = write_string(&module, &info, flags).unwrap();
+        assert!(output.contains("= 0x1.fffffep+127f;"), "{output}");
+        assert!(output.contains("= -0x1.fffffep+127f;"), "{output}");
+        let parsed = wgsl::parse_str(&output).unwrap();
+        validator.validate(&parsed).unwrap();
+        let endpoints: Vec<_> = parsed
+            .constants
+            .iter()
+            .map(|(_, constant)| {
+                let Expression::Literal(Literal::F32(value)) =
+                    parsed.global_expressions[constant.init]
+                else {
+                    panic!("expected an f32 literal")
+                };
+                value.to_bits()
+            })
+            .collect();
+        assert_eq!(endpoints, [f32::MAX.to_bits(), f32::MIN.to_bits()]);
+    }
+}
