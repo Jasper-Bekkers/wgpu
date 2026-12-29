@@ -1762,6 +1762,15 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                 Op::ExecutionMode => self.parse_execution_mode(inst),
                 Op::String => self.parse_string(inst),
                 Op::Source => self.parse_source(inst),
+                Op::SourceContinued if self.controls.is_some() => {
+                    self.switch(ModuleState::Source, inst.op)?;
+                    inst.expect_at_least(2)?;
+                    let (_, left) = self.next_string(inst.wc - 1)?;
+                    if left != 0 {
+                        return Err(Error::InvalidOperand);
+                    }
+                    Ok(())
+                }
                 Op::SourceExtension => self.parse_source_extension(inst),
                 Op::Name => self.parse_name(inst),
                 Op::MemberName => self.parse_member_name(inst),

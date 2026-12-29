@@ -141,6 +141,7 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
             let fun_inst = self.next_inst()?;
             log::debug!("{:?}", fun_inst.op);
             match fun_inst.op {
+                spirv::Op::NoLine if self.controls.is_some() => fun_inst.expect(1)?,
                 spirv::Op::Line => {
                     fun_inst.expect(4)?;
                     let _file_id = self.next()?;

@@ -36,6 +36,7 @@ pub struct EntryControl {
 /// A result's decorations and position in the final, sorted function arena.
 #[derive(Debug)]
 pub struct ControlledExpression {
+    pub function_id: Word,
     pub result_id: Word,
     pub function: Handle<Function>,
     pub expression: Handle<Expression>,
@@ -111,6 +112,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                 .map_err(|_| Error::InvalidId(result_id))?;
             seen.insert(result_id);
             expressions.push(ControlledExpression {
+                function_id,
                 result_id,
                 function,
                 expression,
