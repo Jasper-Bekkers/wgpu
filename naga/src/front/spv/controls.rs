@@ -6,9 +6,19 @@ use super::{Error, Frontend, LookupHelper as _};
 use crate::{Expression, FastHashMap, FastHashSet, Function, Handle};
 use spirv::Word;
 
+pub(super) fn supports_non_uniform(cap: spirv::Capability) -> bool {
+    use spirv::Capability as C;
+    matches!(
+        cap,
+        C::ShaderNonUniform
+            | C::SampledImageArrayNonUniformIndexing
+            | C::StorageImageArrayNonUniformIndexing
+    )
+}
+
 #[derive(Default)]
 pub(super) struct Pending {
-    pub preserve_capability: bool,
+    pub capabilities: Vec<spirv::Capability>,
     pub preserve_f32: FastHashSet<Word>,
     pub entries: Vec<(Word, usize)>,
     pub targets: FastHashMap<Word, (bool, bool)>,
@@ -38,11 +48,18 @@ pub struct ControlledExpression {
 #[derive(Debug)]
 pub struct ControlledModule {
     module: crate::Module,
+    capabilities: Vec<spirv::Capability>,
     entries: Vec<EntryControl>,
     expressions: Vec<ControlledExpression>,
 }
 
 impl ControlledModule {
+    /// Full ordered input requirements, including those whose use must be
+    /// resolved before a backend can emit non-uniform resource selection.
+    pub fn capabilities(&self) -> &[spirv::Capability] {
+        &self.capabilities
+    }
+
     pub fn entries(&self) -> impl Iterator<Item = (&EntryControl, &crate::EntryPoint)> {
         self.entries
             .iter()
@@ -109,6 +126,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
         expressions.sort_unstable_by_key(|e| (e.function.index(), e.result_id));
         Ok(ControlledModule {
             module,
+            capabilities: pending.capabilities,
             entries,
             expressions,
         })

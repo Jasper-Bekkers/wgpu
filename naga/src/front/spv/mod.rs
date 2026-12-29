@@ -1768,6 +1768,18 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                 Op::ModuleProcessed => self.parse_module_processed(inst),
                 Op::Decorate => self.parse_decorate(inst),
                 Op::MemberDecorate => self.parse_member_decorate(inst),
+                // DXC also emits source locations before global declarations
+                // and functions. They do not change the module section or
+                // executable instructions. The input DR retains the locations.
+                Op::Line if self.controls.is_some() => {
+                    inst.expect(4)?;
+                    let file = self.next()?;
+                    self.lookup_string.lookup(file)?;
+                    let _row = self.next()?;
+                    let _column = self.next()?;
+                    Ok(())
+                }
+                Op::NoLine if self.controls.is_some() => inst.expect(1),
                 Op::TypeVoid => self.parse_type_void(inst),
                 Op::TypeBool => self.parse_type_bool(inst, &mut module),
                 Op::TypeInt => self.parse_type_int(inst, &mut module),
@@ -1889,9 +1901,11 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
         let capability = self.next()?;
         let cap =
             spirv::Capability::from_u32(capability).ok_or(Error::UnknownCapability(capability))?;
-        if cap == spirv::Capability::SignedZeroInfNanPreserve {
-            if let Some(controls) = &mut self.controls {
-                controls.preserve_capability = true;
+        if let Some(controls) = &mut self.controls {
+            controls.capabilities.push(cap);
+            if cap == spirv::Capability::SignedZeroInfNanPreserve
+                || controls::supports_non_uniform(cap)
+            {
                 return Ok(());
             }
         }
@@ -1999,7 +2013,11 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                     .controls
                     .as_mut()
                     .ok_or(Error::UnsupportedExecutionMode(mode_id))?;
-                if !controls.preserve_capability || args != [32] {
+                if !controls
+                    .capabilities
+                    .contains(&spirv::Capability::SignedZeroInfNanPreserve)
+                    || args != [32]
+                {
                     return Err(Error::UnsupportedExecutionMode(mode_id));
                 }
                 controls.preserve_f32.insert(ep_id);
@@ -2137,6 +2155,17 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
         let mut dec = self.future_decor.remove(&id).unwrap_or_default();
         self.next_decoration(inst, 2, &mut dec)?;
         if let Some(controls) = &mut self.controls {
+            if dec.non_uniform
+                && !controls
+                    .capabilities
+                    .iter()
+                    .copied()
+                    .any(controls::supports_non_uniform)
+            {
+                return Err(Error::InvalidDecoration(
+                    spirv::Decoration::NonUniform as spirv::Word,
+                ));
+            }
             if dec.no_contraction || dec.non_uniform {
                 controls
                     .targets
