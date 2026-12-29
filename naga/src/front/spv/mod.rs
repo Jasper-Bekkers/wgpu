@@ -27,6 +27,7 @@ This value then gets used instead of `OpLoad` result later on.
 [spv]: https://www.khronos.org/registry/SPIR-V/
 */
 
+mod controls;
 mod convert;
 mod error;
 mod function;
@@ -34,6 +35,7 @@ mod image;
 mod next_block;
 mod null;
 
+pub use controls::{ControlledExpression, ControlledModule, EntryControl};
 pub use error::Error;
 
 use alloc::{borrow::ToOwned, string::String, vec, vec::Vec};
@@ -226,6 +228,8 @@ enum Majority {
 
 #[derive(Debug, Default)]
 struct Decoration {
+    no_contraction: bool,
+    non_uniform: bool,
     name: Option<String>,
     built_in: Option<spirv::Word>,
     location: Option<spirv::Word>,
@@ -610,6 +614,7 @@ enum SignAnchor {
 
 #[expect(missing_debug_implementations, reason = "would be way too verbose?")]
 pub struct Frontend<I> {
+    controls: Option<controls::Pending>,
     data: I,
     data_offset: usize,
     state: ModuleState,
@@ -680,6 +685,7 @@ pub struct Frontend<I> {
 impl<I: Iterator<Item = u32>> Frontend<I> {
     pub fn new(data: I, options: &Options) -> Self {
         Frontend {
+            controls: None,
             data,
             data_offset: 0,
             state: ModuleState::Empty,
@@ -772,6 +778,14 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
         let dec_typed = spirv::Decoration::from_u32(raw).ok_or(Error::InvalidDecoration(raw))?;
         log::trace!("\t\t{}: {:?}", dec.debug_name(), dec_typed);
         match dec_typed {
+            spirv::Decoration::NoContraction if self.controls.is_some() => {
+                inst.expect(base_words + 1)?;
+                dec.no_contraction = true;
+            }
+            spirv::Decoration::NonUniform if self.controls.is_some() => {
+                inst.expect(base_words + 1)?;
+                dec.non_uniform = true;
+            }
             spirv::Decoration::BuiltIn => {
                 inst.expect(base_words + 2)?;
                 dec.built_in = Some(self.next()?);
@@ -847,6 +861,9 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                 dec.specialization_constant_id = Some(self.next()?);
             }
             other => {
+                if self.controls.is_some() && other != spirv::Decoration::Block {
+                    return Err(Error::InvalidDecoration(raw));
+                }
                 let level = match other {
                     // Block decorations show up everywhere and we don't
                     // really care about them, so to prevent log spam
@@ -1705,6 +1722,10 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
     }
 
     pub fn parse(mut self) -> Result<crate::Module, Error> {
+        self.parse_inner()
+    }
+
+    fn parse_inner(&mut self) -> Result<crate::Module, Error> {
         let mut module = {
             if self.next()? != spirv::MAGIC_NUMBER {
                 return Err(Error::InvalidHeader);
@@ -1805,6 +1826,9 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
         // Do entry point specific processing after all functions are parsed so that we can
         // cull unused problematic builtins of gl_PerVertex.
         for (ep, fun_id) in mem::take(&mut self.deferred_entry_points) {
+            if let Some(controls) = &mut self.controls {
+                controls.entries.push((fun_id, module.entry_points.len()));
+            }
             self.process_entry_point(&mut module, ep, fun_id)?;
         }
 
@@ -1865,6 +1889,12 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
         let capability = self.next()?;
         let cap =
             spirv::Capability::from_u32(capability).ok_or(Error::UnknownCapability(capability))?;
+        if cap == spirv::Capability::SignedZeroInfNanPreserve {
+            if let Some(controls) = &mut self.controls {
+                controls.preserve_capability = true;
+                return Ok(());
+            }
+        }
         if !SUPPORTED_CAPABILITIES.contains(&cap) {
             if self.options.strict_capabilities {
                 return Err(Error::UnsupportedCapability(cap));
@@ -1964,6 +1994,16 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
             ExecutionMode::from_u32(mode_id).ok_or(Error::UnsupportedExecutionMode(mode_id))?;
 
         match mode {
+            ExecutionMode::SignedZeroInfNanPreserve if self.controls.is_some() => {
+                let controls = self
+                    .controls
+                    .as_mut()
+                    .ok_or(Error::UnsupportedExecutionMode(mode_id))?;
+                if !controls.preserve_capability || args != [32] {
+                    return Err(Error::UnsupportedExecutionMode(mode_id));
+                }
+                controls.preserve_f32.insert(ep_id);
+            }
             ExecutionMode::EarlyFragmentTests => {
                 ep.early_depth_test = Some(crate::EarlyDepthTest::Force);
             }
@@ -2096,6 +2136,13 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
         let id = self.next()?;
         let mut dec = self.future_decor.remove(&id).unwrap_or_default();
         self.next_decoration(inst, 2, &mut dec)?;
+        if let Some(controls) = &mut self.controls {
+            if dec.no_contraction || dec.non_uniform {
+                controls
+                    .targets
+                    .insert(id, (dec.no_contraction, dec.non_uniform));
+            }
+        }
         self.future_decor.insert(id, dec);
         Ok(())
     }
@@ -2111,6 +2158,9 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
             .remove(&(id, member))
             .unwrap_or_default();
         self.next_decoration(inst, 3, &mut dec)?;
+        if dec.no_contraction || dec.non_uniform {
+            return Err(Error::InvalidId(id));
+        }
         self.future_member_decor.insert((id, member), dec);
         Ok(())
     }

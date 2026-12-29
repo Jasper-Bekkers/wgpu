@@ -1,0 +1,116 @@
+//! SPIR-V controls that ordinary Naga IR cannot express. Retain them alongside
+//! a sealed module: a writer must not consume the unqualified IR by accident.
+use alloc::{boxed::Box, vec::Vec};
+
+use super::{Error, Frontend, LookupHelper as _};
+use crate::{Expression, FastHashMap, FastHashSet, Function, Handle};
+use spirv::Word;
+
+#[derive(Default)]
+pub(super) struct Pending {
+    pub preserve_capability: bool,
+    pub preserve_f32: FastHashSet<Word>,
+    pub entries: Vec<(Word, usize)>,
+    pub targets: FastHashMap<Word, (bool, bool)>,
+    pub expressions: Vec<(Word, Word, Handle<Expression>)>,
+}
+
+/// One original entry and its generated Naga wrapper.
+#[derive(Debug)]
+pub struct EntryControl {
+    pub function_id: Word,
+    pub entry_index: usize,
+    pub preserve_f32: bool,
+}
+
+/// A result's decorations and position in the final, sorted function arena.
+#[derive(Debug)]
+pub struct ControlledExpression {
+    pub result_id: Word,
+    pub function: Handle<Function>,
+    pub expression: Handle<Expression>,
+    pub no_contraction: bool,
+    pub non_uniform: bool,
+}
+
+/// Validation cannot remove controls. Neither mutable arena access nor the
+/// bare module is exposed, so expression remapping requires an explicit pass.
+#[derive(Debug)]
+pub struct ControlledModule {
+    module: crate::Module,
+    entries: Vec<EntryControl>,
+    expressions: Vec<ControlledExpression>,
+}
+
+impl ControlledModule {
+    pub fn entries(&self) -> impl Iterator<Item = (&EntryControl, &crate::EntryPoint)> {
+        self.entries
+            .iter()
+            .map(|e| (e, &self.module.entry_points[e.entry_index]))
+    }
+
+    pub fn expressions(&self) -> impl Iterator<Item = (&ControlledExpression, &Expression)> {
+        self.expressions.iter().map(|e| {
+            (
+                e,
+                &self.module.functions[e.function].expressions[e.expression],
+            )
+        })
+    }
+
+    pub fn validate(
+        &self,
+        validator: &mut crate::valid::Validator,
+    ) -> Result<crate::valid::ModuleInfo, Box<crate::WithSpan<crate::valid::ValidationError>>> {
+        validator.validate(&self.module)
+    }
+}
+
+impl<I: Iterator<Item = u32>> Frontend<I> {
+    /// Strict import with result decorations and f32 SignedZeroInfNanPreserve
+    /// retained. This API never enables permissive capability handling.
+    pub fn parse_with_controls(mut self) -> Result<ControlledModule, Error> {
+        self.options.strict_capabilities = true;
+        self.controls = Some(Pending::default());
+        let module = self.parse_inner()?;
+        let pending = self.controls.take().ok_or(Error::InvalidHeader)?;
+        let mut entries = Vec::with_capacity(pending.entries.len());
+        for (function_id, entry_index) in pending.entries {
+            entries.push(EntryControl {
+                function_id,
+                entry_index,
+                preserve_f32: pending.preserve_f32.contains(&function_id),
+            });
+        }
+
+        let mut expressions = Vec::with_capacity(pending.expressions.len());
+        let mut seen = FastHashSet::default();
+        for (function_id, result_id, expression) in pending.expressions {
+            let function = self.lookup_function.lookup(function_id)?.handle;
+            let &(no_contraction, non_uniform) = pending.targets.lookup(result_id)?;
+            module.functions[function]
+                .expressions
+                .try_get(expression)
+                .map_err(|_| Error::InvalidId(result_id))?;
+            seen.insert(result_id);
+            expressions.push(ControlledExpression {
+                result_id,
+                function,
+                expression,
+                no_contraction,
+                non_uniform,
+            });
+        }
+        for &id in pending.targets.keys() {
+            if !seen.contains(&id) {
+                return Err(Error::InvalidId(id));
+            }
+        }
+        expressions.sort_unstable_by_key(|e| (e.function.index(), e.result_id));
+        Ok(ControlledModule {
+            module,
+            entries,
+            expressions,
+        })
+    }
+}

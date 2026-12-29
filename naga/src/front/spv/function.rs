@@ -300,6 +300,14 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
 
         fun.body = block_ctx.lower();
 
+        if let Some(controls) = &mut self.controls {
+            for (&id, expr) in &self.lookup_expression {
+                if controls.targets.contains_key(&id) {
+                    controls.expressions.push((fun_id, id, expr.handle));
+                }
+            }
+        }
+
         // done
         let fun_handle = module.functions.append(fun, self.span_from_with_op(start));
         self.lookup_function.insert(
