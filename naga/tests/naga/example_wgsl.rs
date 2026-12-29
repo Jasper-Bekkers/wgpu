@@ -52,3 +52,26 @@ pub fn parse_example_wgsl() {
         .unwrap();
     }
 }
+
+#[cfg(feature = "wgsl-out")]
+#[test]
+fn explicit_types_roundtrip_predeclared_results() {
+    use naga::back::wgsl::{write_string, WriterFlags};
+    use naga::valid::{Capabilities, ValidationFlags};
+
+    for source in [
+        include_str!("../in/wgsl/atomicCompareExchange.wgsl"),
+        include_str!("../in/wgsl/math-functions.wgsl"),
+    ] {
+        let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
+        let module = wgsl::parse_str(source).unwrap();
+        let info = validator.validate(&module).unwrap();
+        let output = write_string(&module, &info, WriterFlags::EXPLICIT_TYPES).unwrap();
+        assert!(output
+            .lines()
+            .any(|line| line.trim_start().starts_with("let ") && line.contains(": ")));
+        let parsed =
+            wgsl::parse_str(&output).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&output)));
+        validator.validate(&parsed).unwrap();
+    }
+}

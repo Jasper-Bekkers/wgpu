@@ -1450,10 +1450,15 @@ impl<W: Write> Writer<W> {
     ) -> BackendResult {
         // Write variable name
         write!(self.out, "let {name}")?;
-        if self.flags.contains(WriterFlags::EXPLICIT_TYPES) {
+        // WGSL has no spelling for the predeclared result types of
+        // atomicCompareExchangeWeak, frexp and modf. They must be inferred
+        // even when other named expressions have explicit types.
+        let ty = &func_ctx.info[handle].ty;
+        if self.flags.contains(WriterFlags::EXPLICIT_TYPES)
+            && !matches!(*ty, proc::TypeResolution::Handle(h) if self.is_builtin_wgsl_struct(module, h))
+        {
             write!(self.out, ": ")?;
-            // Write variable type
-            self.write_type_resolution(module, &func_ctx.info[handle].ty)?;
+            self.write_type_resolution(module, ty)?;
         }
 
         write!(self.out, " = ")?;
