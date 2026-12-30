@@ -1503,7 +1503,8 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
             self.get_exp_and_base_ty_handles(pointer_id, ctx, emitter, block, body_idx)?;
 
         log::trace!("\t\t\tlooking up value expr {value_id:?}");
-        let v_lexp_handle = self.lookup_expression.lookup(value_id)?.handle;
+        let value = self.lookup_expression.lookup(value_id)?;
+        let v_lexp_handle = self.get_expr_handle(value_id, value, ctx, emitter, block, body_idx);
 
         block.extend(emitter.finish(ctx.expressions));
         // Create an expression for our result
@@ -3415,5 +3416,71 @@ mod test {
             0x01, 0x00, 0x00, 0x00,
         ];
         let _ = super::parse_u8_slice(&bin, &Default::default()).unwrap();
+    }
+
+    #[test]
+    fn atomic_operand_from_completed_loop() {
+        use crate::valid::{Capabilities, ValidationFlags, Validator};
+        use spirv::Op;
+
+        // A loop's final induction value dominates its merge in SPIR-V.
+        // In Naga the value must cross a lexical scope before the atomic.
+        let mut words = vec![spirv::MAGIC_NUMBER, 0x0001_0300, 0, 21, 0];
+        let mut emit = |op: Op, operands: &[u32]| {
+            words.push(((operands.len() as u32 + 1) << 16) | op as u32);
+            words.extend_from_slice(operands);
+        };
+        emit(Op::Capability, &[spirv::Capability::Shader as u32]);
+        emit(Op::MemoryModel, &[0, 1]);
+        emit(Op::EntryPoint, &[5, 11, u32::from_le_bytes(*b"main"), 0]);
+        emit(Op::ExecutionMode, &[11, 17, 1, 1, 1]);
+        emit(Op::TypeVoid, &[1]);
+        emit(Op::TypeFunction, &[2, 1]);
+        emit(Op::TypeBool, &[3]);
+        emit(Op::TypeInt, &[4, 32, 0]);
+        emit(Op::TypePointer, &[5, 4, 4]);
+        emit(Op::Constant, &[4, 6, 0]);
+        emit(Op::Constant, &[4, 7, 1]);
+        emit(Op::Constant, &[4, 8, 2]);
+        emit(Op::Constant, &[4, 9, 16]);
+        emit(Op::Variable, &[5, 10, 4]);
+        emit(Op::Function, &[1, 11, 0, 2]);
+        emit(Op::Label, &[12]);
+        emit(Op::Branch, &[13]);
+        emit(Op::Label, &[13]);
+        emit(Op::Phi, &[4, 14, 6, 12, 18, 17]);
+        emit(Op::ULessThan, &[3, 15, 14, 9]);
+        emit(Op::LoopMerge, &[19, 17, 0]);
+        emit(Op::BranchConditional, &[15, 16, 19]);
+        emit(Op::Label, &[16]);
+        emit(Op::Branch, &[17]);
+        emit(Op::Label, &[17]);
+        emit(Op::IAdd, &[4, 18, 14, 7]);
+        emit(Op::Branch, &[13]);
+        emit(Op::Label, &[19]);
+        emit(Op::AtomicUMax, &[4, 20, 10, 8, 6, 14]);
+        emit(Op::Return, &[]);
+        emit(Op::FunctionEnd, &[]);
+
+        let module = super::Frontend::new(words.into_iter(), &super::Options::default())
+            .parse()
+            .unwrap();
+        Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .unwrap();
+        let (_, main) = module.functions.iter().next().unwrap();
+        assert_eq!(
+            main.body
+                .iter()
+                .filter(|s| matches!(
+                    s,
+                    crate::Statement::Atomic {
+                        fun: crate::AtomicFunction::Max,
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
     }
 }
