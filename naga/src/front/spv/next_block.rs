@@ -2310,8 +2310,17 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                     ctx.bodies.push(Body::with_parent(body_idx));
 
                     let continue_idx = ctx.bodies.len();
-                    // The continue block inherits the scope of the loop body
-                    ctx.bodies.push(Body::with_parent(loop_body_idx));
+                    // A backend may place continuing at the top of the loop,
+                    // before any body expressions have been evaluated. In
+                    // controlled import, make these scopes siblings for value
+                    // lookup so both phi operands and ordinary uses are saved
+                    // in the producing iteration. The control-flow parent is
+                    // still the loop body for branch and break recognition.
+                    let mut continuation = Body::with_parent(loop_body_idx);
+                    if self.controls.is_some() {
+                        continuation.scope_parent = body_idx;
+                    }
+                    ctx.bodies.push(continuation);
                     ctx.body_for_label.entry(continuing).or_insert(continue_idx);
                     // Let subsequent branches to the continue block know that
                     // they're `Continue` statements.

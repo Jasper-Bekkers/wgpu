@@ -485,6 +485,9 @@ enum BodyFragment {
 struct Body {
     /// The index of the direct parent of this body
     parent: usize,
+    /// Parent for expression visibility. Structured control-flow ancestry
+    /// stays intact when a target needs more restrictive lexical scopes.
+    scope_parent: usize,
     data: Vec<BodyFragment>,
 }
 
@@ -493,6 +496,7 @@ impl Body {
     pub const fn with_parent(parent: usize) -> Self {
         Body {
             parent,
+            scope_parent: parent,
             data: Vec::new(),
         }
     }
@@ -3396,7 +3400,7 @@ fn is_parent(mut child: usize, parent: usize, block_ctx: &BlockContext) -> bool 
             break false;
         }
 
-        child = block_ctx.bodies[child].parent;
+        child = block_ctx.bodies[child].scope_parent;
     }
 }
 
@@ -3418,9 +3422,7 @@ mod test {
         let _ = super::parse_u8_slice(&bin, &Default::default()).unwrap();
     }
 
-    #[test]
-    fn atomic_operand_from_completed_loop() {
-        use crate::valid::{Capabilities, ValidationFlags, Validator};
+    fn induction_loop(carried: bool) -> vec::Vec<u32> {
         use spirv::Op;
 
         // A loop's final induction value dominates its merge in SPIR-V.
@@ -3450,18 +3452,72 @@ mod test {
         emit(Op::Label, &[13]);
         emit(Op::Phi, &[4, 14, 6, 12, 18, 17]);
         emit(Op::ULessThan, &[3, 15, 14, 9]);
+        if carried {
+            emit(Op::IAdd, &[4, 18, 14, 7]);
+        }
         emit(Op::LoopMerge, &[19, 17, 0]);
         emit(Op::BranchConditional, &[15, 16, 19]);
         emit(Op::Label, &[16]);
         emit(Op::Branch, &[17]);
         emit(Op::Label, &[17]);
-        emit(Op::IAdd, &[4, 18, 14, 7]);
+        if !carried {
+            emit(Op::IAdd, &[4, 18, 14, 7]);
+        }
         emit(Op::Branch, &[13]);
         emit(Op::Label, &[19]);
         emit(Op::AtomicUMax, &[4, 20, 10, 8, 6, 14]);
         emit(Op::Return, &[]);
         emit(Op::FunctionEnd, &[]);
 
+        words
+    }
+
+    #[test]
+    fn controlled_continuing_captures_body_values() {
+        use crate::valid::{Capabilities, ValidationFlags, Validator};
+        use crate::{Expression, Statement};
+
+        // An update computed in the body feeds the next iteration's phi.
+        // Backends can emit continuing before the body, so its operands
+        // must be valid without any evaluation in the current iteration.
+        let mut reader =
+            super::Frontend::new(induction_loop(true).into_iter(), &super::Options::default());
+        reader.controls = Some(super::controls::Pending::default());
+        let module = reader.parse_inner().unwrap();
+        Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .unwrap();
+        let (_, main) = module.functions.iter().next().unwrap();
+        let (body, continuing) = main
+            .body
+            .iter()
+            .find_map(|s| match s {
+                Statement::Loop {
+                    body, continuing, ..
+                } => Some((body, continuing)),
+                _ => None,
+            })
+            .unwrap();
+        let saved = continuing
+            .iter()
+            .find_map(|s| match *s {
+                Statement::Store { value, .. } => match main.expressions[value] {
+                    Expression::Load { pointer } => Some(pointer),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("expected the carried value to be saved before continuing");
+        assert!(body.iter().any(|s| matches!(*s,
+            Statement::Store {pointer, value} if pointer==saved &&
+                matches!(main.expressions[value],Expression::Binary {op:crate::BinaryOperator::Add,..})
+        )));
+    }
+
+    #[test]
+    fn atomic_operand_from_completed_loop() {
+        use crate::valid::{Capabilities, ValidationFlags, Validator};
+        let words = induction_loop(false);
         let module = super::Frontend::new(words.into_iter(), &super::Options::default())
             .parse()
             .unwrap();
