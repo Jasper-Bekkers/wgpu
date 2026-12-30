@@ -112,6 +112,34 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
             }
         }
 
+        // A private copy loses the uniform origin of WorkgroupId in WGSL.
+        // Forward the immutable value through the entry wrapper. Ordinary
+        // callees can still read the private copy, and component accesses
+        // use the same load override as whole-vector loads.
+        if let Some(ep) = self.lookup_entry_point.get(&fun_id) {
+            for &id in &ep.variable_ids {
+                let variable = self.lookup_variable.lookup(id)?;
+                if let super::Variable::Input(ref arg) = variable.inner {
+                    if matches!(
+                        arg.binding,
+                        Some(crate::Binding::BuiltIn(crate::BuiltIn::WorkGroupId))
+                    ) {
+                        let handle = fun.expressions.append(
+                            crate::Expression::FunctionArgument(fun.arguments.len() as u32),
+                            module.global_variables.get_span(variable.handle),
+                        );
+                        fun.arguments.push(crate::FunctionArgument {
+                            name: arg.name.clone(),
+                            ty: module.global_variables[variable.handle].ty,
+                            binding: None,
+                        });
+                        self.lookup_load_override
+                            .insert(id, super::LookupLoadOverride::Loaded(handle));
+                    }
+                }
+            }
+        }
+
         // Note the index this function's handle will be assigned, for tracing.
         let function_index = module.functions.len();
 
@@ -344,6 +372,7 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
             diagnostic_filter_leaf: None,
         };
 
+        let mut arguments = Vec::new();
         // 1. copy the inputs from arguments to privates
         for &v_id in ep.variable_ids.iter() {
             let lvar = self.lookup_variable.lookup(v_id)?;
@@ -380,6 +409,12 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
                     span,
                 );
 
+                if matches!(
+                    arg.binding,
+                    Some(crate::Binding::BuiltIn(crate::BuiltIn::WorkGroupId))
+                ) {
+                    arguments.push(load_expr);
+                }
                 let mut arg = arg.clone();
                 if ep.stage == crate::ShaderStage::Fragment {
                     if let Some(ref mut binding) = arg.binding {
@@ -395,7 +430,7 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
         function.body.push(
             crate::Statement::Call {
                 function: dummy_handle,
-                arguments: Vec::new(),
+                arguments,
                 result: None,
             },
             crate::Span::default(),

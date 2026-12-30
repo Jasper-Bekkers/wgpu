@@ -3558,6 +3558,82 @@ mod test {
     }
 
     #[test]
+    fn wrapper_forwards_workgroup_id() {
+        use crate::valid::{Capabilities, ValidationFlags, Validator};
+        use crate::{Expression as E, Statement};
+        use spirv::Op;
+        let mut words = vec![spirv::MAGIC_NUMBER, 0x0001_0300, 0, 17, 0];
+        let mut emit = |op: Op, operands: &[u32]| {
+            words.push(((operands.len() as u32 + 1) << 16) | op as u32);
+            words.extend_from_slice(operands);
+        };
+        emit(Op::Capability, &[spirv::Capability::Shader as u32]);
+        emit(Op::MemoryModel, &[0, 1]);
+        emit(
+            Op::EntryPoint,
+            &[5, 10, u32::from_le_bytes(*b"main"), 0, 8, 9],
+        );
+        emit(Op::ExecutionMode, &[10, 17, 32, 1, 1]);
+        emit(
+            Op::Decorate,
+            &[8, 11, spirv::BuiltIn::LocalInvocationId as u32],
+        );
+        emit(Op::Decorate, &[9, 11, spirv::BuiltIn::WorkgroupId as u32]);
+        emit(Op::TypeVoid, &[1]);
+        emit(Op::TypeFunction, &[2, 1]);
+        emit(Op::TypeInt, &[3, 32, 0]);
+        emit(Op::TypeVector, &[4, 3, 3]);
+        emit(Op::TypePointer, &[5, 1, 4]);
+        emit(Op::TypePointer, &[6, 1, 3]);
+        emit(Op::Constant, &[3, 7, 0]);
+        emit(Op::Variable, &[5, 8, 1]);
+        emit(Op::Variable, &[5, 9, 1]);
+        emit(Op::Function, &[1, 10, 0, 2]);
+        emit(Op::Label, &[11]);
+        emit(Op::Load, &[4, 12, 9]);
+        emit(Op::CompositeExtract, &[3, 13, 12, 1]);
+        emit(Op::AccessChain, &[6, 14, 9, 7]);
+        emit(Op::Load, &[3, 15, 14]);
+        emit(Op::IAdd, &[3, 16, 13, 15]);
+        emit(Op::Return, &[]);
+        emit(Op::FunctionEnd, &[]);
+        let module = super::Frontend::new(words.into_iter(), &super::Options::default())
+            .parse()
+            .unwrap();
+        Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .unwrap();
+        let entry = &module.entry_points[0].function;
+        let (callee, args) = entry
+            .body
+            .iter()
+            .find_map(|s| match s {
+                Statement::Call {
+                    function,
+                    arguments,
+                    ..
+                } => Some((&module.functions[*function], arguments)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(args.len(), 1);
+        assert!(matches!(entry.expressions[args[0]], E::FunctionArgument(1)));
+        assert_eq!(callee.arguments.len(), 1);
+        assert!(callee.arguments[0].binding.is_none());
+        let access_count = callee
+            .expressions
+            .iter()
+            .filter(|(_, expr)| match expr {
+                E::Access { base, .. } | E::AccessIndex { base, .. } => {
+                    matches!(callee.expressions[*base], E::FunctionArgument(0))
+                }
+                _ => false,
+            })
+            .count();
+        assert_eq!(access_count, 2);
+    }
+
+    #[test]
     fn comparison_sampler_parameter() {
         use crate::valid::{Capabilities, ValidationFlags, Validator};
         use spirv::Op;
