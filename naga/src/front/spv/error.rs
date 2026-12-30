@@ -123,6 +123,11 @@ pub enum Error {
     InvalidVectorType(Handle<crate::Type>),
     #[error("inconsistent comparison sampling {0:?}")]
     InconsistentComparisonSampling(Handle<crate::GlobalVariable>),
+    #[error("inconsistent comparison sampling in function %{function} argument {argument}")]
+    InconsistentComparisonArgument {
+        function: spirv::Word,
+        argument: usize,
+    },
     #[error("wrong function result type %{0}")]
     WrongFunctionResultType(spirv::Word),
     #[error("wrong function argument type %{0}")]

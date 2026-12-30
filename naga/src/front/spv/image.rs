@@ -199,7 +199,7 @@ fn extract_image_coordinates(
 
 pub(super) fn patch_comparison_type(
     flags: SamplingFlags,
-    var: &mut crate::GlobalVariable,
+    ty: &mut Handle<crate::Type>,
     arena: &mut UniqueArena<crate::Type>,
 ) -> bool {
     if !flags.contains(SamplingFlags::COMPARISON) {
@@ -209,10 +209,14 @@ pub(super) fn patch_comparison_type(
         return false;
     }
 
-    log::debug!("Flipping comparison for {var:?}");
-    let original_ty = &arena[var.ty];
-    let original_ty_span = arena.get_span(var.ty);
+    log::debug!("Flipping comparison for {ty:?}");
+    let original_ty = &arena[*ty];
+    let original_ty_span = arena.get_span(*ty);
     let ty_inner = match original_ty.inner {
+        crate::TypeInner::Image {
+            class: crate::ImageClass::Depth { .. },
+            ..
+        } => return true,
         crate::TypeInner::Image {
             class: crate::ImageClass::Sampled { multi, .. },
             dim,
@@ -227,7 +231,7 @@ pub(super) fn patch_comparison_type(
     };
 
     let name = original_ty.name.clone();
-    var.ty = arena.insert(
+    *ty = arena.insert(
         crate::Type {
             name,
             inner: ty_inner,

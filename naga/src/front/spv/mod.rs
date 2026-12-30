@@ -1700,6 +1700,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
         &mut self,
         handle: Option<Handle<crate::Function>>,
         fun: &mut crate::Function,
+        types: &mut UniqueArena<crate::Type>,
     ) -> Result<(), Error> {
         // Note: this search is a bit unfortunate
         let (fun_id, mut parameters_sampling) = match handle {
@@ -1728,6 +1729,22 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
         )?;
 
         if let Some(lookup) = self.lookup_function.get_mut(&fun_id) {
+            // SPIR-V has a single sampler type. Once callees have
+            // contributed their sampling requirements, reflect those
+            // requirements on each parameter as well as on its callers.
+            for (argument, (param, &flags)) in fun
+                .arguments
+                .iter_mut()
+                .zip(&parameters_sampling)
+                .enumerate()
+            {
+                if !image::patch_comparison_type(flags, &mut param.ty, types) {
+                    return Err(Error::InconsistentComparisonArgument {
+                        function: fun_id,
+                        argument,
+                    });
+                }
+            }
             lookup.parameters_sampling = parameters_sampling;
         }
         Ok(())
@@ -1887,17 +1904,17 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
         }
         // patch all the functions
         for (handle, fun) in module.functions.iter_mut() {
-            self.patch_function(Some(handle), fun)?;
+            self.patch_function(Some(handle), fun, &mut module.types)?;
         }
         for ep in module.entry_points.iter_mut() {
-            self.patch_function(None, &mut ep.function)?;
+            self.patch_function(None, &mut ep.function, &mut module.types)?;
         }
 
         // Check all the images and samplers to have consistent comparison property.
         for (handle, flags) in self.handle_sampling.drain() {
             if !image::patch_comparison_type(
                 flags,
-                module.global_variables.get_mut(handle),
+                &mut module.global_variables.get_mut(handle).ty,
                 &mut module.types,
             ) {
                 return Err(Error::InconsistentComparisonSampling(handle));
@@ -3538,5 +3555,77 @@ mod test {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn comparison_sampler_parameter() {
+        use crate::valid::{Capabilities, ValidationFlags, Validator};
+        use spirv::Op;
+        // A comparison sampler travels through a forwarding function. The
+        // sampled depth image is a global, shared by every invocation.
+        let mut words = vec![spirv::MAGIC_NUMBER, 0x0001_0300, 0, 30, 0];
+        let mut emit = |op: Op, operands: &[u32]| {
+            words.push(((operands.len() as u32 + 1) << 16) | op as u32);
+            words.extend_from_slice(operands);
+        };
+        emit(Op::Capability, &[spirv::Capability::Shader as u32]);
+        emit(Op::MemoryModel, &[0, 1]);
+        emit(Op::EntryPoint, &[4, 25, u32::from_le_bytes(*b"main"), 0]);
+        emit(Op::ExecutionMode, &[25, 7]); // OriginUpperLeft
+        for (resource, binding) in [(12, 0), (13, 1)] {
+            emit(Op::Decorate, &[resource, 34, 0]);
+            emit(Op::Decorate, &[resource, 33, binding]);
+        }
+        emit(Op::TypeVoid, &[1]);
+        emit(Op::TypeFunction, &[2, 1]);
+        emit(Op::TypeFloat, &[3, 32]);
+        emit(Op::TypeVector, &[4, 3, 2]);
+        emit(Op::TypeImage, &[5, 3, 1, 1, 0, 0, 1, 0]);
+        emit(Op::TypeSampler, &[6]);
+        emit(Op::TypeSampledImage, &[7, 5]);
+        emit(Op::TypePointer, &[8, 0, 5]);
+        emit(Op::TypePointer, &[9, 0, 6]);
+        emit(Op::Constant, &[3, 10, 0]);
+        emit(Op::ConstantComposite, &[4, 11, 10, 10]);
+        emit(Op::Variable, &[8, 12, 0]);
+        emit(Op::Variable, &[9, 13, 0]);
+        emit(Op::TypeFunction, &[14, 3, 6]);
+        emit(Op::Function, &[3, 15, 0, 14]);
+        emit(Op::FunctionParameter, &[6, 16]);
+        emit(Op::Label, &[17]);
+        emit(Op::Load, &[5, 18, 12]);
+        emit(Op::SampledImage, &[7, 19, 18, 16]);
+        emit(Op::ImageSampleDrefExplicitLod, &[3, 20, 19, 11, 10, 2, 10]);
+        emit(Op::ReturnValue, &[20]);
+        emit(Op::FunctionEnd, &[]);
+        emit(Op::Function, &[3, 21, 0, 14]);
+        emit(Op::FunctionParameter, &[6, 22]);
+        emit(Op::Label, &[23]);
+        emit(Op::FunctionCall, &[3, 24, 15, 22]);
+        emit(Op::ReturnValue, &[24]);
+        emit(Op::FunctionEnd, &[]);
+        emit(Op::Function, &[1, 25, 0, 2]);
+        emit(Op::Label, &[26]);
+        emit(Op::Load, &[6, 27, 13]);
+        emit(Op::FunctionCall, &[3, 28, 21, 27]);
+        emit(Op::Return, &[]);
+        emit(Op::FunctionEnd, &[]);
+        let module = super::Frontend::new(words.into_iter(), &super::Options::default())
+            .parse()
+            .unwrap();
+        Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .unwrap();
+        let mut parameters = 0;
+        for (_, function) in module.functions.iter() {
+            for arg in &function.arguments {
+                assert!(matches!(
+                    module.types[arg.ty].inner,
+                    crate::TypeInner::Sampler { comparison: true }
+                ));
+                parameters += 1;
+            }
+        }
+        assert_eq!(parameters, 2);
     }
 }
