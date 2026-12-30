@@ -16,6 +16,46 @@ pub(super) fn supports_non_uniform(cap: spirv::Capability) -> bool {
     )
 }
 
+/// Invert the SPIR-V writer's barrier/load/barrier expansion when the global
+/// address is uniform by construction. Reuse the load handle to preserve all
+/// source-expression identities. Dynamic pointers and atomics stay explicit.
+pub(super) fn uniform_load(
+    ctx: &mut super::BlockContext<'_>,
+    block: &mut crate::Block,
+    span: crate::Span,
+) -> bool {
+    use crate::Statement as S;
+    let [.., S::ControlBarrier(flags), S::Emit(range)] = &block[..] else {
+        return false;
+    };
+    let Some((result, last)) = range.first_and_last() else {
+        return false;
+    };
+    if result != last || *flags != crate::Barrier::WORK_GROUP {
+        return false;
+    }
+    let Expression::Load { pointer } = ctx.expressions[result] else {
+        return false;
+    };
+    let Expression::GlobalVariable(handle) = ctx.expressions[pointer] else {
+        return false;
+    };
+    let global = &ctx.module.global_variables[handle];
+    if global.space != crate::AddressSpace::WorkGroup
+        || !global.memory_decorations.is_empty()
+        || !matches!(
+            ctx.module.types[global.ty].inner,
+            crate::TypeInner::Scalar(_)
+        )
+    {
+        return false;
+    }
+    ctx.expressions[result] = Expression::WorkGroupUniformLoadResult { ty: global.ty };
+    block.cull(block.len() - 2..);
+    block.push(S::WorkGroupUniformLoad { pointer, result }, span);
+    true
+}
+
 #[derive(Default)]
 pub(super) struct Pending {
     /// Keep SPIR-V block identity separate from Naga's interned struct type.

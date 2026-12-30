@@ -1642,6 +1642,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                 | S::Kill
                 | S::ControlBarrier(_)
                 | S::MemoryBarrier(_)
+                | S::WorkGroupUniformLoad { .. }
                 | S::Store { .. }
                 | S::ImageStore { .. }
                 | S::Atomic { .. }
@@ -1683,7 +1684,6 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                         }
                     }
                 }
-                S::WorkGroupUniformLoad { .. } => unreachable!(),
                 S::CooperativeStore { .. } => unreachable!(),
             }
             i += 1;

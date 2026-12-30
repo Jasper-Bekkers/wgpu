@@ -95,7 +95,12 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
             };
         }
 
+        // Recognize only three consecutive instructions in the same block.
+        let mut uniform_barrier = false;
+        let mut uniform_load = false;
         let terminator = loop {
+            let after_barrier = core::mem::take(&mut uniform_barrier);
+            let after_load = core::mem::take(&mut uniform_load);
             use spirv::Op;
             let start = self.data_offset;
             let inst = self.next_inst()?;
@@ -729,6 +734,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                     );
                 }
                 Op::Load => {
+                    uniform_load = after_barrier && inst.wc == 4;
                     inst.expect_at_least(4)?;
 
                     let result_type_id = self.next()?;
@@ -2460,7 +2466,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                 Op::ControlBarrier => {
                     inst.expect(4)?;
                     let exec_scope_id = self.next()?;
-                    let _mem_scope_raw = self.next()?;
+                    let mem_scope_id = self.next()?;
                     let semantics_id = self.next()?;
                     let exec_scope_const = self.lookup_constant.lookup(exec_scope_id)?;
                     let semantics_const = self.lookup_constant.lookup(semantics_id)?;
@@ -2492,7 +2498,24 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                         );
 
                         block.extend(emitter.finish(ctx.expressions));
-                        block.push(crate::Statement::ControlBarrier(flags), span);
+                        let exact = self.controls.is_some()
+                            && exec_scope == spirv::Scope::Workgroup as u32
+                            && semantics
+                                == (spirv::MemorySemantics::ACQUIRE_RELEASE
+                                    | spirv::MemorySemantics::WORKGROUP_MEMORY)
+                                    .bits()
+                            && self
+                                .lookup_constant
+                                .get(&mem_scope_id)
+                                .and_then(|c| resolve_constant(ctx.gctx(), &c.inner))
+                                == Some(exec_scope);
+                        if !(exact
+                            && after_load
+                            && super::controls::uniform_load(ctx, &mut block, span))
+                        {
+                            block.push(crate::Statement::ControlBarrier(flags), span);
+                            uniform_barrier = exact;
+                        }
                         emitter.start(ctx.expressions);
                     } else {
                         log::warn!("Unsupported barrier execution scope: {exec_scope}");
